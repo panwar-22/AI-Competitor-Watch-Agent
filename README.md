@@ -1,3 +1,4 @@
+<<<<<<< HEAD
 # AI Competitor Watch Agent
 
 Give it 5-10 company names and a time window (24h / 7d / 30d). It finds real recent
@@ -81,3 +82,6 @@ cd backend
 ```
 
 Start Streamlit from the project root in a second terminal. The frontend defaults to `http://127.0.0.1:8010`; override it with the `COMPETITOR_WATCH_API_URL` environment variable if you choose another backend port.
+=======
+# AI-Competitor-Watch-Agent
+>>>>>>> origin/main
