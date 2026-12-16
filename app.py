@@ -321,13 +321,16 @@ with st.sidebar:
     brief = st.session_state.last_brief
     st.caption(f"Report date: {(brief or {}).get('report_date', 'Not run yet')}")
     window_days = st.selectbox(
-        "Time window", list(WINDOWS), index=2,
-        format_func=lambda days: f"Last {days} days", key="watch_time_window",
-    )
+    "Time window",
+    list(WINDOWS),
+    index=1,
+    format_func=lambda days: f"Last {days} days",
+    key="watch_time_window",
+)
     focus_areas = st.multiselect("Focus areas", FOCUS_AREAS, default=["Pricing", "Partnerships", "Product"])
-    run_clicked = st.button("Run agent", type="primary", use_container_width=True)
+    run_clicked = st.button("Run agent", type="primary", width="stretch")
     st.caption("Gemini analysis + Tavily search · Runs entirely inside Streamlit Cloud.")
-    connectivity_clicked = st.button("Test connectivity", use_container_width=True)
+    connectivity_clicked = st.button("Test connectivity", width="stretch")
 
     st.divider()
     st.markdown("**History**")
@@ -337,7 +340,7 @@ with st.sidebar:
         "Saved briefs", [""] + history_labels,
         label_visibility="collapsed", key="saved_brief_selector",
     )
-    if st.button("Load selected brief", disabled=not selected_history, use_container_width=True):
+    if st.button("Load selected brief", disabled=not selected_history, width="stretch"):
         try:
             selected_path = BRIEFS_DIR / selected_history
             st.session_state.last_brief = _load_history(selected_path)
@@ -349,8 +352,8 @@ with st.sidebar:
         try:
             markdown = _render_brief_markdown(st.session_state.last_brief)
             json_data = json.dumps(st.session_state.last_brief, indent=2, ensure_ascii=False, default=str)
-            st.download_button("Download Markdown", markdown, file_name="competitor-brief.md", mime="text/markdown", use_container_width=True)
-            st.download_button("Download JSON", json_data, file_name="competitor-brief.json", mime="application/json", use_container_width=True)
+            st.download_button("Download Markdown", markdown, file_name="competitor-brief.md", mime="text/markdown", width="stretch")
+            st.download_button("Download JSON", json_data, file_name="competitor-brief.json", mime="application/json", width="stretch")
         except Exception as exc:
             st.error(f"Download rendering unavailable: {exc}")
 
@@ -402,7 +405,7 @@ company_table = st.data_editor(
     num_rows="dynamic",
     hide_index=True,
     key="companies_editor",
-    use_container_width=True,
+    width="stretch",
 )
 st.session_state.companies_df = company_table
 
@@ -454,3 +457,4 @@ if st.session_state.last_run_error:
 if __name__ == "__main__":
     # Streamlit executes the script as the app; this guard keeps imports side-effect safe.
     pass
+

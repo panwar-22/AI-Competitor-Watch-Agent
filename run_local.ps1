@@ -9,17 +9,22 @@ $rootPython = Join-Path $repo ".venv\Scripts\python.exe"
 if (-not (Test-Path $backendPython)) {
     $backendPython = (Get-Command python -ErrorAction Stop).Source
 }
-if (Test-Path $rootPython) {
-    & $rootPython -c "import streamlit, pandas, httpx" 2>$null
-    if ($LASTEXITCODE -eq 0) { $uiPython = $rootPython }
+$uiCandidates = @()
+if (Test-Path $rootPython) { $uiCandidates += $rootPython }
+if (Test-Path $backendPython) { $uiCandidates += $backendPython }
+$uiCandidates += (Get-Command python -ErrorAction Stop).Source
+foreach ($candidate in ($uiCandidates | Select-Object -Unique)) {
+    & $candidate -c "import streamlit, pandas, httpx, pydantic_settings, google.genai, tavily" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        $uiPython = $candidate
+        break
+    }
 }
 if (-not $uiPython) {
-    $uiPython = (Get-Command python -ErrorAction Stop).Source
+    throw "No available Python environment has the packages required by the Streamlit app. Run: python -m pip install -r requirements.txt"
 }
 & $backendPython -c "import fastapi, uvicorn, httpx, groq" 2>$null
 if ($LASTEXITCODE -ne 0) { throw "Backend dependencies are missing. Install backend/requirements.txt into backend/.venv first." }
-& $uiPython -c "import streamlit, pandas, httpx" 2>$null
-if ($LASTEXITCODE -ne 0) { throw "UI dependencies are missing. Install the repository requirements.txt first." }
 
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
 $prior = $null

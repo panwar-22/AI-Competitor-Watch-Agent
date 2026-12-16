@@ -46,12 +46,22 @@ class Settings(BaseSettings):
     tavily_api_key: SecretStr | None = None
     brave_api_key: SecretStr | None = None
 
-    @field_validator("gemini_api_key", "tavily_api_key", "brave_api_key")
+    @field_validator(
+        "gemini_api_key",
+        "tavily_api_key",
+        "brave_api_key",
+        "https_proxy",
+        mode="before",
+    )
     @classmethod
-    def reject_empty_optional_keys(cls, key):
-        if key is not None and not key.get_secret_value().strip():
-            raise ValueError("API keys must not be empty when provided")
-        return key
+    def normalize_empty_optional_keys(cls, value):
+        if value is None:
+            return None
+
+        if isinstance(value, str) and not value.strip():
+            return None
+
+        return value
 
     @property
     def cors_origin_list(self) -> list[str]:
