@@ -122,7 +122,7 @@ class WatchResult(BaseModel):
     review_articles: list[ReviewArticle] = Field(default_factory=list)
     report: dict[str, list[str]]
     errors: list[str] = Field(default_factory=list)
-    stats: dict[str, int] = Field(default_factory=dict)
+    stats: dict[str, int | str | None] = Field(default_factory=dict)
 
 
 # UI-facing brief shape, kept as a module constant rather than a Pydantic field.
@@ -144,7 +144,7 @@ BRIEF = {
     "watchlist": ["str"],
     "diagnostics": {
         "queries": "int",
-        "zero_hit": "int|null",
+        "zero_hit": "int",
         "rejected": ["str"],
     },
 }

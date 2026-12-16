@@ -1,100 +1,58 @@
-"""Gemini-backed structured article analysis with injectable client/settings."""
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+"""Groq-backed structured article analysis with an injectable client."""
+import json
 import logging
-import re
 import threading
-import time
+from typing import Any
 
-from google import genai
-from google.genai.errors import APIError
-from google.genai import types
+from groq import Groq
+from pydantic import ValidationError
 
-from app.ai.prompts import SYSTEM_PROMPT, build_analysis_prompt
+from app.ai.groq_utils import RequestMetrics, _call_with_retries, _is_rate_limit_error
 from app.ai.parser import parse_analysis_response
+from app.ai.prompts import SYSTEM_PROMPT, build_analysis_prompt
 from app.config import Settings, get_settings
-from app.schemas import ArticleAnalysis, MonitoringWindow
+from app.schemas import ArticleAnalysis, MonitoringWindow, RawArticle
 from app.search.utils import is_recent
 
 logger = logging.getLogger(__name__)
 
-MAX_RETRIES = 2
-MAX_RATE_LIMIT_RETRIES = 1
-MAX_RETRY_DELAY_SECONDS = 60.0
-RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
-_request_slot_lock = threading.Lock()
-_next_request_at = 0.0
+
+def _format_validation_error(error: ValidationError) -> str:
+    issues = []
+    for issue in error.errors():
+        field = ".".join(str(part) for part in issue["loc"]) or "response"
+        issues.append(f"{field}: {issue['msg']}")
+    return "; ".join(issues)
 
 
-class GeminiRateLimitError(RuntimeError):
-    code = 429
-
-
-def _retry_delay(error: APIError, retry_number: int) -> float:
-    response = getattr(error, "response", None)
-    headers = getattr(response, "headers", None)
-    retry_after = headers.get("Retry-After") if headers else None
-    if retry_after:
-        try:
-            delay = float(retry_after)
-        except ValueError:
-            try:
-                retry_at = parsedate_to_datetime(retry_after)
-                if retry_at.tzinfo is None:
-                    retry_at = retry_at.replace(tzinfo=timezone.utc)
-                delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
-            except (TypeError, ValueError, OverflowError):
-                delay = 2 ** (retry_number - 1)
-    else:
-        match = re.search(r"retry(?:\s+in|Delay)[^0-9]{0,24}(\d+(?:\.\d+)?)\s*s", str(error), re.I)
-        delay = float(match.group(1)) if match else 2 ** (retry_number - 1)
-    return min(MAX_RETRY_DELAY_SECONDS, max(0.0, delay))
-
-
-def _has_retry_hint(error: APIError) -> bool:
-    headers = getattr(getattr(error, "response", None), "headers", None) or {}
-    if headers.get("Retry-After"):
-        return True
-    message = str(error)
-    return bool(re.search(r"retry(?:\s+in|Delay)[^0-9]{0,24}\d+(?:\.\d+)?\s*s", message, re.I))
-
-
-def _wait_for_request_slot(min_interval: float) -> None:
-    global _next_request_at
-    if min_interval <= 0:
-        return
-    with _request_slot_lock:
-        delay = _next_request_at - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        _next_request_at = time.monotonic() + min_interval
-
-
-class GeminiAnalyzer:
-    def __init__(self, settings: Settings | None = None, client=None):
+class GroqAnalyzer:
+    def __init__(self, settings: Settings | None = None, client: Any | None = None) -> None:
         self.settings = settings or get_settings()
-        key = self.settings.gemini_api_key
-        if client is None:
-            if not key or not key.get_secret_value():
-                raise RuntimeError("Gemini is not configured. Set GEMINI_API_KEY.")
-            proxy = self.settings.outbound_proxy_url
-            client_args = {"proxy": proxy} if proxy else None
-            client = genai.Client(
-                api_key=key.get_secret_value(),
-                http_options=types.HttpOptions(
-                    timeout=int(self.settings.gemini_timeout_seconds * 1000),
-                    clientArgs=client_args,
-                ),
+        self.client = (
+            client
+            if client is not None
+            else Groq(
+                api_key=self.settings.groq_api_key.get_secret_value(),
+                max_retries=0,
             )
-        self.client = client
-        self.model = self.settings.gemini_model
+        )
+        self.model = self.settings.groq_model
+        self.provider_name = self.settings.provider_display_name
         self._rate_limit_reached = threading.Event()
+        self.request_metrics = RequestMetrics()
+        self._request_semaphore = threading.BoundedSemaphore(
+            self.settings.groq_max_concurrency
+        )
 
     @property
     def rate_limit_reached(self) -> bool:
         return self._rate_limit_reached.is_set()
 
-    def analyze(self, article, monitoring_window="7d") -> ArticleAnalysis:
+    def analyze(
+        self,
+        article: RawArticle,
+        monitoring_window: str | MonitoringWindow = "7d",
+    ) -> ArticleAnalysis:
         window = MonitoringWindow(getattr(monitoring_window, "value", monitoring_window))
         if is_recent(article.published_at, window) is not True:
             return ArticleAnalysis(
@@ -103,65 +61,50 @@ class GeminiAnalyzer:
                 confidence=1.0,
             )
         if self._rate_limit_reached.is_set():
-            raise GeminiRateLimitError("Gemini rate limit reached; remaining article analyses were skipped.")
-        prompt = build_analysis_prompt(article, monitoring_window)
-        transient_retries = 0
-        rate_limit_retries = 0
+            raise RuntimeError(f"{self.provider_name} rate limit reached; remaining article analyses were skipped.")
+
+        article = article.model_copy(update={"snippet": (article.snippet or "")[:600]})
+
+        schema = json.dumps(ArticleAnalysis.model_json_schema(), ensure_ascii=False)
+        messages = [
+            {
+                "role": "system",
+                "content": f"{SYSTEM_PROMPT}\n\nResponse JSON Schema:\n{schema}",
+            },
+            {"role": "user", "content": build_analysis_prompt(article, window)},
+        ]
         try:
-            while True:
-                _wait_for_request_slot(self.settings.gemini_min_request_interval_seconds)
-                if self._rate_limit_reached.is_set():
-                    raise GeminiRateLimitError(
-                        "Gemini rate limit reached; remaining article analyses were skipped."
-                    )
-                try:
-                    response = self.client.models.generate_content(
+            with self._request_semaphore:
+                response = _call_with_retries(
+                    lambda: self.client.chat.completions.create(
                         model=self.model,
-                        contents=[SYSTEM_PROMPT, prompt],
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            response_schema=ArticleAnalysis,
-                            temperature=0.1,
-                        ),
-                    )
-                    break
-                except APIError as exc:
-                    if exc.code == 429:
-                        # Retry a 429 only when the provider gives a reset time. Without
-                        # it, this is usually a project quota limit, so fail over locally.
-                        if not _has_retry_hint(exc) or rate_limit_retries >= MAX_RATE_LIMIT_RETRIES:
-                            self._rate_limit_reached.set()
-                            raise GeminiRateLimitError("Gemini quota is exhausted; using local analysis.") from exc
-                        rate_limit_retries += 1
-                        delay = _retry_delay(exc, rate_limit_retries)
-                        logger.warning("Gemini returned HTTP 429; one quota-aware retry in %.1f seconds", delay)
-                        time.sleep(delay)
-                        continue
-                    if exc.code not in RETRYABLE_STATUS_CODES or transient_retries >= MAX_RETRIES:
-                        raise
-                    transient_retries += 1
-                    delay = _retry_delay(exc, transient_retries)
-                    logger.warning(
-                        "Gemini returned HTTP %d; retrying in %.1f seconds (%d/%d)",
-                        exc.code,
-                        delay,
-                        transient_retries,
-                        MAX_RETRIES,
-                    )
-                    time.sleep(delay)
-                    continue
-                break
-            text = getattr(response, "text", None)
-            if not text:
-                raise ValueError("Gemini returned an empty response")
-            result = parse_analysis_response(text)
-            if result.is_material:
-                expected_date = article.published_at.date().isoformat()
-                if result.source_date not in (None, expected_date):
-                    raise ValueError("Gemini source_date does not match the article publication date")
-                result = result.model_copy(update={"source_date": expected_date})
-            return result
+                        messages=messages,
+                        response_format={"type": "json_object"},
+                        temperature=0.1,
+                        max_tokens=self.settings.groq_max_tokens,
+                    ),
+                    model_name=self.model,
+                    token_estimate=sum(len(str(message.get("content", ""))) for message in messages) // 4,
+                    metrics=self.request_metrics,
+                )
         except Exception as exc:
-            # Avoid repeating full SDK tracebacks (which can include request details) for every hit.
-            logger.error("Gemini article analysis failed (%s)", type(exc).__name__)
+            if _is_rate_limit_error(exc):
+                self._rate_limit_reached.set()
+            logger.error("%s article analysis failed (%s)", self.provider_name, type(exc).__name__)
             raise
+
+        choices = getattr(response, "choices", None)
+        text = choices[0].message.content if choices else None
+        if not text:
+            raise ValueError(f"{self.provider_name} returned an empty response")
+        try:
+            result = parse_analysis_response(text)
+        except ValidationError as exc:
+            raise ValueError(f"{self.provider_name} response validation failed: {_format_validation_error(exc)}") from exc
+
+        if result.is_material:
+            expected_date = article.published_at.date().isoformat()
+            if result.source_date not in (None, expected_date):
+                raise ValueError(f"{self.provider_name} source_date does not match the article publication date")
+            result = result.model_copy(update={"source_date": expected_date})
+        return result

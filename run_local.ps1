@@ -16,7 +16,7 @@ if (Test-Path $rootPython) {
 if (-not $uiPython) {
     $uiPython = (Get-Command python -ErrorAction Stop).Source
 }
-& $backendPython -c "import fastapi, uvicorn, httpx, google.genai" 2>$null
+& $backendPython -c "import fastapi, uvicorn, httpx, groq" 2>$null
 if ($LASTEXITCODE -ne 0) { throw "Backend dependencies are missing. Install backend/requirements.txt into backend/.venv first." }
 & $uiPython -c "import streamlit, pandas, httpx" 2>$null
 if ($LASTEXITCODE -ne 0) { throw "UI dependencies are missing. Install the repository requirements.txt first." }

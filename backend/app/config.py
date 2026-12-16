@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, SecretStr, field_validator
+from pydantic import Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -40,14 +40,19 @@ class Settings(BaseSettings):
         # Hard cap even if an old local .env still contains 3.
         return 1
 
-    # LLM settings
-    # Gemini is the only provider currently implemented by app.ai.analyzer.
-    llm_provider: Literal["gemini"] = "gemini"
+    @field_validator("groq_api_key")
+    @classmethod
+    def require_nonempty_groq_key(cls, key: SecretStr) -> SecretStr:
+        if not key.get_secret_value().strip():
+            raise ValueError("GROQ_API_KEY must not be empty")
+        return key
 
-    gemini_api_key: SecretStr | None = None
-    gemini_model: str = "gemini-3.5-flash-lite"
-    gemini_min_request_interval_seconds: float = Field(default=10.0, ge=1.0)
-    gemini_timeout_seconds: float = Field(default=45.0, ge=5.0, le=120.0)
+    # LLM settings
+    groq_api_key: SecretStr
+    groq_model: str = "openai/gpt-oss-120b"
+    groq_max_concurrency: int = Field(default=2, ge=1)
+    groq_max_tokens: int = Field(default=512, ge=64, le=2048)
+    provider_display_name: str = "Groq"
 
     # Optional outbound proxy for restricted backend hosts. Kept secret because
     # proxy URLs may contain credentials.
@@ -68,8 +73,11 @@ class Settings(BaseSettings):
 
     @property
     def llm_ready(self) -> bool:
-        key = self.gemini_api_key
-        return bool(key and key.get_secret_value())
+        return bool(self.groq_api_key.get_secret_value())
+
+    @property
+    def llm_provider(self) -> str:
+        return "groq"
 
     @property
     def search_ready(self) -> bool:
@@ -92,4 +100,11 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     """Return cached application settings."""
-    return Settings()
+    try:
+        return Settings()
+    except ValidationError as exc:
+        if any(error["loc"] == ("groq_api_key",) for error in exc.errors()):
+            raise RuntimeError(
+                "GROQ_API_KEY is required. Set it in backend/.env or the process environment."
+            ) from None
+        raise

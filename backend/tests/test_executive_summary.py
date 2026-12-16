@@ -19,14 +19,14 @@ class FakeModels:
         self.text = text
         self.calls = []
 
-    def generate_content(self, **kwargs):
+    def create(self, **kwargs):
         self.calls.append(kwargs)
-        return SimpleNamespace(text=self.text)
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=self.text))])
 
 
 class FakeClient:
     def __init__(self, text):
-        self.models = FakeModels(text)
+        self.chat = SimpleNamespace(completions=FakeModels(text))
 
 
 def sample_update(company="Stripe", category=Category.PRODUCT, importance=Importance.HIGH):
@@ -64,13 +64,14 @@ def test_summary_uses_structured_output_and_only_provided_data():
         companies=["Stripe", "Adyen"],
         updates=[sample_update(), sample_update("Adyen", Category.PARTNERSHIP, Importance.MEDIUM)],
         watchlist=["Wise: potential hiring update"],
-        settings=Settings(gemini_model="test"),
+        settings=Settings(groq_model="test"),
         client=client,
     )
     assert result == bullets
-    request = client.models.calls[0]
-    assert request["config"].response_mime_type == "application/json"
-    prompt_data = json.loads(request["contents"][1])
+    request = client.chat.completions.calls[0]
+    assert request["response_format"] == {"type": "json_object"}
+    assert request["model"] == "test"
+    prompt_data = json.loads(request["messages"][1]["content"])
     assert prompt_data["companies"] == ["Stripe", "Adyen"]
     assert len(prompt_data["updates"]) == 2
     assert prompt_data["watchlist"] == ["Wise: potential hiring update"]

@@ -42,7 +42,10 @@ async def tavily_search_with_retry(
         try:
             response = await send_request()
         except retryable_errors as exc:
-            last_error = SearchError(f"Network error ({type(exc).__name__})")
+            last_error = SearchError(
+                "Tavily connection failed; configure HTTPS_PROXY in backend/.env "
+                f"or allow outbound HTTPS ({type(exc).__name__})."
+            )
             if attempt == max_attempts:
                 raise last_error from exc
         else:

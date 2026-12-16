@@ -27,13 +27,13 @@ intelligence brief. Built one phase at a time.
 
 Open http://127.0.0.1:8010/api/health and http://127.0.0.1:8010/docs
 
-Set `LLM_PROVIDER=gemini` and `GEMINI_API_KEY` in `backend/.env`, then POST
+Set GROQ_API_KEY in .env before running. Put `GROQ_API_KEY` in `backend/.env`, then POST
 `/api/watch` with 5-10 company names and a `24h`, `7d`, or `30d` window. The
 response includes evidence-linked updates, per-company report bullets, run
 statistics, collection/analysis errors, and a review queue for undated or
 provisional articles. The agent selects at most one distinct article per
-company for analysis. Gemini requests run sequentially with a 10-second minimum
-interval and bounded retries. On quota exhaustion, the agent switches to local,
+company for analysis. Groq requests run sequentially with bounded retries.
+On quota exhaustion, the agent switches to local,
 evidence-based analysis and preserves provisional results in the review queue.
 
 ## Run (Streamlit UI)
@@ -55,12 +55,12 @@ public HTTPS URL. In the Streamlit app's **Settings → Secrets**, set:
 
     COMPETITOR_WATCH_API_URL = "https://your-backend.example.com"
 
-Set `GEMINI_API_KEY` and any selected search-provider key on the backend host,
+Set `GROQ_API_KEY` and any selected search-provider key on the backend host,
 where FastAPI runs. With `SEARCH_PROVIDER=google_news_rss` (the default), no
 Tavily key is needed. If the backend host uses an outbound proxy, set
 `HTTPS_PROXY` in `backend/.env` or in the backend process environment. Proxy
 credentials are never returned by diagnostics. Allow outbound access from the backend host to its selected
-search provider and Gemini; allow the Streamlit app to reach the backend URL.
+search provider and Groq; allow the Streamlit app to reach the backend URL.
 
 
 ## Local ports

@@ -1,12 +1,13 @@
-"""Evidence-bound Gemini executive summaries with validated local fallback."""
+"""Evidence-bound Groq executive summaries with validated local fallback."""
 import json
 import re
 from collections import Counter
+from typing import Any
 
-from google import genai
-from google.genai import types
-from pydantic import BaseModel, Field, field_validator
+from groq import Groq
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from app.ai.groq_utils import RequestMetrics, _call_with_retries
 from app.config import Settings, get_settings
 from app.schemas import Update
 
@@ -31,9 +32,14 @@ class ExecutiveSummary(BaseModel):
         return bullets
 
 
-def fallback_summary(updates: list[Update]) -> list[str]:
+def fallback_summary(
+    updates: list[Update], *, provider_display_name: str | None = None,
+    rate_limited: bool = False,
+) -> list[str]:
     """Create three short statements using only structured update fields."""
     if not updates:
+        if rate_limited and provider_display_name:
+            return [f"No material updates could be confirmed after {provider_display_name} rate limiting; candidate stories remain in the review queue."]
         return [EMPTY_SUMMARY]
 
     high_count = sum(update.importance.value == "High" for update in updates)
@@ -59,18 +65,19 @@ def generate_executive_summary(
     updates: list[Update],
     watchlist: list[str],
     settings: Settings | None = None,
-    client=None,
+    client: Any | None = None,
+    request_metrics: RequestMetrics | None = None,
 ) -> list[str]:
-    """Ask Gemini for a structured summary; validate every bullet before returning it."""
+    """Ask Groq for a structured summary; validate every bullet before returning it."""
     if not updates:
         return [EMPTY_SUMMARY]
 
     settings = settings or get_settings()
     if client is None:
-        key = settings.gemini_api_key
-        if not key or not key.get_secret_value():
-            raise RuntimeError("Gemini is not configured for executive summaries")
-        client = genai.Client(api_key=key.get_secret_value())
+        client = Groq(
+            api_key=settings.groq_api_key.get_secret_value(),
+            max_retries=0,
+        )
 
     payload = {
         "report_date": report_date,
@@ -85,19 +92,36 @@ def generate_executive_summary(
         } for update in updates],
         "watchlist": watchlist,
     }
-    response = client.models.generate_content(
-        model=settings.gemini_model,
-        contents=[SUMMARY_SYSTEM_PROMPT, json.dumps(payload, ensure_ascii=False)],
-        config=types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExecutiveSummary,
+    schema = json.dumps(ExecutiveSummary.model_json_schema(), ensure_ascii=False)
+    messages = [
+                {
+                    "role": "system",
+                    "content": f"{SUMMARY_SYSTEM_PROMPT}\n\nResponse JSON Schema:\n{schema}",
+                },
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ]
+    response = _call_with_retries(
+        lambda: client.chat.completions.create(
+            model=settings.groq_model,
+            messages=messages,
+            response_format={"type": "json_object"},
             temperature=0.1,
+            max_tokens=settings.groq_max_tokens,
         ),
+        model_name=settings.groq_model,
+        token_estimate=sum(len(str(message.get("content", ""))) for message in messages) // 4,
+        metrics=request_metrics,
     )
-    text = getattr(response, "text", None)
+    choices = getattr(response, "choices", None)
+    text = choices[0].message.content if choices else None
     if not text:
-        raise ValueError("Gemini returned an empty executive summary")
-    result = ExecutiveSummary.model_validate_json(text)
-    if len(result.summary) < 3:
-        raise ValueError("Executive summary must contain 3 to 5 bullets when updates exist")
+        raise ValueError(f"{settings.provider_display_name} returned an empty executive summary")
+    try:
+        result = ExecutiveSummary.model_validate_json(text)
+    except ValidationError as exc:
+        issues = "; ".join(
+            f"{'.'.join(str(part) for part in issue['loc']) or 'response'}: {issue['msg']}"
+            for issue in exc.errors()
+        )
+        raise ValueError(f"{settings.provider_display_name} executive summary validation failed: {issues}") from exc
     return result.summary

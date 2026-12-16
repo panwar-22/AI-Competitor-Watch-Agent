@@ -17,6 +17,7 @@ from urllib.request import Request, urlopen
 import pandas as pd
 import httpx
 import streamlit as st
+from backend.app.ui_messages import rate_limit_banner
 
 
 ROOT = Path(__file__).resolve().parent
@@ -129,12 +130,20 @@ def _run_via_existing_api(inputs: dict) -> dict:
         "watchlist": watchlist,
         "diagnostics": {
             "queries": stats.get("searches"),
-            "zero_hit": None,
+            "zero_hit": stats.get("zero_hit", 0),
             "candidate_articles": stats.get("candidate_articles"),
             "analysis_selected": stats.get("analysis_selected", stats.get("analyzed")),
             "limit_excluded": stats.get("limit_excluded"),
             "rate_limited": stats.get("rate_limited", 0),
             "fallback_used": bool(stats.get("fallback_used", 0)),
+            "provider_display_name": stats.get("provider_display_name", "Groq"),
+            "requests_attempted": stats.get("requests_attempted", 0),
+            "requests_succeeded": stats.get("requests_succeeded", 0),
+            "requests_rate_limited": stats.get("requests_rate_limited", 0),
+            "requests_failed": stats.get("requests_failed", 0),
+            "last_error_status": stats.get("last_error_status"),
+            "last_error_code": stats.get("last_error_code"),
+            "local_analysis_count": stats.get("local_analysis_count", 0),
             "rejected": result.get("errors", []),
         },
     }
@@ -198,10 +207,9 @@ def _show_diagnostics(brief: dict, *, expanded: bool = False) -> None:
         selected_col.metric("Selected for analysis", diagnostics.get("analysis_selected", "N/A"))
         if diagnostics.get("limit_excluded"):
             st.caption(f"Excluded {diagnostics['limit_excluded']} duplicate or over-limit candidates before analysis.")
-        if diagnostics.get("fallback_used"):
-            st.info("Local evidence-based analysis was used for this run.")
-        if diagnostics.get("rate_limited"):
-            st.warning("Gemini quota was reached. Remaining candidates were analyzed locally and retained for review.")
+        if diagnostics.get("fallback_used") and not diagnostics.get("rate_limited"):
+            provider = diagnostics.get("provider_display_name", "Groq")
+            st.info(f"{provider} was unavailable; local evidence-based analysis was used for this run.")
         rejected = diagnostics.get("rejected") or []
         if rejected:
             st.markdown("**Rejected results**")
@@ -233,15 +241,13 @@ def _render_brief(brief: dict) -> None:
         st.caption("No executive summary was returned.")
 
     rejected = diagnostics.get("rejected") or []
-    rate_limited = diagnostics.get("rate_limited") or sum("HTTP 429" in str(reason) for reason in rejected)
-    if rate_limited:
-        st.warning(
-            f"Gemini quota was reached after {rate_limited} provider request(s). "
-            "Local analysis handled remaining articles; provisional results are in the review list."
-        )
+    rate_limited = bool(diagnostics.get("rate_limited"))
+    banner = rate_limit_banner(diagnostics)
+    if banner:
+        st.warning(banner)
 
     if not updates:
-        if diagnostics.get("rejected"):
+        if diagnostics.get("rejected") and not rate_limited:
             st.warning("No updates were produced, and the run reported provider or analysis errors. This is an incomplete run, not confirmation that there was no news.")
         else:
             st.info("No material updates were found for this run.")
@@ -368,7 +374,8 @@ if connectivity_clicked:
             config = client.get(f"{BACKEND_URL}/api/config-check")
             if config.is_success:
                 config_data = config.json()
-                st.write("Gemini configured:", config_data.get("llm_ready", False))
+                provider_name = config_data.get("provider_display_name", "AI provider")
+                st.write(f"{provider_name} configured:", config_data.get("llm_ready", False))
                 st.write("Local fallback ready:", config_data.get("fallback_ready", False))
                 st.write("Article analysis cap:", config_data.get("max_articles_per_company", "unknown"))
                 st.write("Backend proxy configured:", config_data.get("outbound_proxy_ready", False))

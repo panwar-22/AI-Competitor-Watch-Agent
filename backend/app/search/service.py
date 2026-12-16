@@ -135,7 +135,7 @@ async def collect(
     # STEP 2: Execute searches concurrently.
     sem = asyncio.Semaphore(settings.max_concurrency)
 
-    async def run(job: _Job) -> list[RawArticle]:
+    async def run(job: _Job) -> tuple[list[RawArticle], bool]:
 
         async with sem:
 
@@ -146,10 +146,11 @@ async def collect(
                     request.window,
                     job.topic
                 )
-                return [article.model_copy(update={
+                articles = [article.model_copy(update={
                     "company_domain": job.domain or None,
                     "company_industry": job.industry or None,
                 }) for article in results]
+                return articles, False
 
             except Exception as exc:
 
@@ -161,7 +162,7 @@ async def collect(
                 logger.warning(msg)
                 errors.append(msg)
 
-                return []
+                return [], True
 
     batches = await asyncio.gather(
         *(run(job) for job in jobs)
@@ -169,13 +170,15 @@ async def collect(
 
     fetched = [
         article
-        for batch in batches
+        for batch, _failed in batches
         for article in batch
     ]
+    zero_hit = sum(1 for batch, failed in batches if not batch and not failed)
 
     # STEP 3: Initialize statistics.
     stats = {
         "searches": len(jobs),
+        "zero_hit": zero_hit,
         "fetched": len(fetched),
         "not_mentioning_company": 0,
         "too_old": 0,

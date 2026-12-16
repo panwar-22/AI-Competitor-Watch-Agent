@@ -4,8 +4,9 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from app.ai.analyzer import GeminiAnalyzer, GeminiRateLimitError, _wait_for_request_slot
+from app.ai.analyzer import GroqAnalyzer
 from app.ai.fallback_analyzer import analyze_fallback
+from app.ai.groq_utils import RequestMetrics, _is_rate_limit_error
 from app.config import get_settings
 from app.deduplication import deduplicate_articles
 from app.reports.generator import generate_report
@@ -15,6 +16,20 @@ from app.search.service import collect
 from app.search.utils import is_recent
 
 logger = logging.getLogger(__name__)
+
+
+def _provider_error_detail(error: Exception, provider_name: str) -> str:
+    response = getattr(error, "response", None)
+    status = getattr(error, "status_code", None)
+    if not isinstance(status, int) and _is_rate_limit_error(error):
+        status = 429
+    body = getattr(error, "body", None)
+    if body is None and response is not None:
+        body = getattr(response, "text", None)
+    body_text = " ".join(str(body if body is not None else error).split())[:200]
+    if isinstance(status, int):
+        return f"{provider_name} request failed: HTTP {status}: {body_text}"
+    return f"{provider_name} request failed: {type(error).__name__}: {body_text}"
 
 
 def _to_update(article: RawArticle, result: ArticleAnalysis) -> Update:
@@ -38,8 +53,9 @@ def _to_update(article: RawArticle, result: ArticleAnalysis) -> Update:
 async def run_watch(request: WatchRequest, *, settings=None, providers=None,
                     analyzer=None, now=None) -> WatchResult:
     settings = settings or get_settings()
+    provider_name = getattr(settings, "provider_display_name", "Groq")
     collected = await collect(request, settings=settings, providers=providers, now=now)
-    analyzer = analyzer or (GeminiAnalyzer(settings=settings) if settings.llm_ready else None)
+    analyzer = analyzer or (GroqAnalyzer(settings=settings) if settings.llm_ready else None)
     candidates = deduplicate_articles(collected.articles)
     def article_date(article):
         published = article.published_at
@@ -61,8 +77,11 @@ async def run_watch(request: WatchRequest, *, settings=None, providers=None,
     errors = list(collected.errors)
     rate_limited = False
     fallback_used = analyzer is None
+    local_analysis_count = 0
+    manual_metrics = RequestMetrics()
+    analyzer_metrics = getattr(analyzer, "request_metrics", None)
     if analyzer is None:
-        errors.append("Gemini is not configured; local evidence-based analysis was used.")
+        errors.append(f"{provider_name} is not configured; local evidence-based analysis was used.")
 
     # Keep all model calls sequential. This makes the configured inter-request
     # interval meaningful and prevents already-queued calls after a 429.
@@ -70,31 +89,40 @@ async def run_watch(request: WatchRequest, *, settings=None, providers=None,
         analysis_error = None
         result = None
         if analyzer is not None and not rate_limited and not getattr(analyzer, "rate_limit_reached", False):
+            if analyzer_metrics is None:
+                manual_metrics.record_attempt()
             try:
                 result = await asyncio.to_thread(analyzer.analyze, article, request.window)
+                if analyzer_metrics is None:
+                    manual_metrics.record_success()
             except Exception as exc:
                 analysis_error = exc
-                code = getattr(exc, "code", None)
-                rate_limited = isinstance(exc, GeminiRateLimitError) or code == 429
-                if rate_limited:
-                    errors.append("Gemini rate limit reached; switched this run to local analysis.")
-                else:
-                    errors.append(f"Analysis failed for {article.company}: {type(exc).__name__}.")
-                logger.warning("Gemini analysis failed for %s (%s); using local analysis", article.company, type(exc).__name__)
+                rate_limited = _is_rate_limit_error(exc)
+                if analyzer_metrics is None:
+                    manual_metrics.record_error(exc)
+                if not rate_limited:
+                    detail = _provider_error_detail(exc, provider_name)
+                    errors.append(f"Analysis failed for {article.company}: {detail}")
+                logger.warning("%s analysis failed for %s (%s); using local analysis", provider_name, article.company, type(exc).__name__)
 
         if result is None:
             fallback_used = True
+            local_analysis_count += 1
             try:
                 result = analyze_fallback(article, request.window)
             except Exception as exc:
                 logger.exception("Local fallback failed for %s", article.company)
                 review.append(ReviewArticle(company=article.company, headline=article.title,
                     url=article.url, source=article.source, published_at=article.published_at,
-                    reason=f"Both Gemini and local analysis failed ({type(exc).__name__}); manual review required."))
+                    reason=f"Both {provider_name} and local analysis failed ({type(exc).__name__}); manual review required."))
                 continue
             if analysis_error is not None or analyzer is None or rate_limited:
-                reason = ("Gemini quota exhausted; local analysis is provisional. Verify this source."
-                          if rate_limited else "Local fallback analysis is provisional. Verify this source.")
+                if rate_limited:
+                    reason = f"{provider_name} rate-limited; local analysis is provisional. Verify this source."
+                elif analysis_error is not None:
+                    reason = f"{_provider_error_detail(analysis_error, provider_name)}; local analysis is provisional. Verify this source."
+                else:
+                    reason = f"{provider_name} unavailable; local analysis is provisional. Verify this source."
                 review.append(ReviewArticle(company=article.company, headline=article.title,
                     url=article.url, source=article.source, published_at=article.published_at,
                     reason=reason))
@@ -147,16 +175,17 @@ async def run_watch(request: WatchRequest, *, settings=None, providers=None,
     ]
     summary_client = getattr(analyzer, "client", None)
     if not updates:
-        summary = fallback_summary(updates)
-        if review:
+        summary = fallback_summary(updates, provider_display_name=provider_name, rate_limited=rate_limited)
+        if rate_limited:
+            summary = fallback_summary(updates, provider_display_name=provider_name, rate_limited=True)
+        elif review:
             summary = [f"No update could be confirmed automatically; {len(review)} candidate article(s) remain in the review queue."]
-        elif errors:
+        elif errors and not rate_limited:
             summary = ["No update could be confirmed because provider errors occurred; review the diagnostics and queued articles before concluding there was no news."]
     elif fallback_used or rate_limited or summary_client is None:
-        summary = fallback_summary(updates)
+        summary = fallback_summary(updates, provider_display_name=provider_name, rate_limited=rate_limited)
     else:
         try:
-            await asyncio.to_thread(_wait_for_request_slot, settings.gemini_min_request_interval_seconds)
             summary = await asyncio.to_thread(generate_executive_summary,
                 report_date=report_date,
                 window=request.window.value,
@@ -165,22 +194,25 @@ async def run_watch(request: WatchRequest, *, settings=None, providers=None,
                 watchlist=watchlist,
                 settings=getattr(analyzer, "settings", settings),
                 client=summary_client,
+                request_metrics=analyzer_metrics or manual_metrics,
             )
         except Exception as exc:
             logger.warning("Executive summary generation failed (%s)", type(exc).__name__)
-            if getattr(exc, "code", None) == 429:
+            if _is_rate_limit_error(exc):
                 rate_limited = True
                 fallback_used = True
-                errors.append("Gemini rate limit reached during executive summary; a local summary was used.")
             else:
                 errors.append(f"Executive summary failed: {type(exc).__name__}")
                 fallback_used = True
-            summary = fallback_summary(updates)
+            summary = fallback_summary(updates, provider_display_name=provider_name, rate_limited=rate_limited)
+    request_stats = analyzer_metrics.snapshot() if analyzer_metrics is not None else manual_metrics.snapshot()
     stats = dict(collected.stats)
     stats.update({"candidate_articles": collected.stats.get("distinct_candidates", len(candidates)),
                   "limit_excluded": collected.stats.get("limit_excluded", 0) + len(candidates) - len(articles),
                   "analysis_selected": len(articles), "analyzed": len(articles),
                   "material": len(updates), "review_required": len(review),
-                  "rate_limited": int(rate_limited), "fallback_used": int(fallback_used)})
+                  "local_analysis_count": local_analysis_count,
+                  "rate_limited": int(rate_limited), "fallback_used": int(fallback_used),
+                  "provider_display_name": provider_name, **request_stats})
     return WatchResult(companies=request.companies, window=request.window, updates=updates,
         summary=summary, review_articles=review, report=report, errors=errors, stats=stats)

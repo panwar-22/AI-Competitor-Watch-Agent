@@ -1,4 +1,4 @@
-"""Small evidence-only classifier used when Gemini is unavailable or quota-limited."""
+"""Small evidence-only classifier used when Groq is unavailable or quota-limited."""
 import re
 
 from app.schemas import ArticleAnalysis, AnalysisCategory, Importance

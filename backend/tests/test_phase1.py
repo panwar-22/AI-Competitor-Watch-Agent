@@ -52,13 +52,14 @@ def test_window_delta():
     assert MonitoringWindow.MONTH.delta.days == 30
 
 
-def test_watch_rejects_missing_gemini_configuration(monkeypatch):
-    from types import SimpleNamespace
-    from app import main
-    monkeypatch.setattr(main, "settings", SimpleNamespace(llm_ready=False))
-    response = client.post("/api/watch", json={"companies": FIVE, "window": "7d"})
-    assert response.status_code == 503
-    assert "GEMINI_API_KEY" in response.json()["detail"]
+def test_startup_rejects_missing_groq_key(monkeypatch):
+    from app.config import get_settings
+
+    get_settings.cache_clear()
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    with pytest.raises(RuntimeError, match="GROQ_API_KEY"):
+        get_settings()
+    get_settings.cache_clear()
 
 
 def test_watch_rejects_overlapping_run(monkeypatch):

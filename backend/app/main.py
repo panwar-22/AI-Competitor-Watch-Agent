@@ -33,9 +33,11 @@ def create_app() -> FastAPI:
         """Reports WHETHER keys are set (true/false). It never returns the keys themselves."""
         return {
             "llm_provider": settings.llm_provider,
+            "provider_display_name": settings.provider_display_name,
             "llm_ready": settings.llm_ready,
             "fallback_ready": True,
             "max_articles_per_company": 1,
+            "groq_max_concurrency": settings.groq_max_concurrency,
             "outbound_proxy_ready": bool(settings.outbound_proxy_url),
             "search_provider": settings.search_provider,
             "search_ready": settings.search_ready,

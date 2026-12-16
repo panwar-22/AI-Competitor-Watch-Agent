@@ -56,12 +56,13 @@ def test_is_recent():
 
 
 # ---------- queries ----------
-def test_default_queries_and_focus_extras():
+def test_queries_use_one_search_per_company_and_include_focus_areas():
     base = build_queries("Stripe", [])
-    assert len(base) == 3 and base[0][0] == "news"
+    assert len(base) == 1 and base[0][0] == "news"
+    assert "latest business news" in base[0][1]
     extra = build_queries("Stripe", [Category.PRICING, Category.HIRING])
-    assert len(extra) == 4                      # Pricing adds one; Hiring is already covered
-    assert "pricing" in extra[-1][1].lower()
+    assert len(extra) == 1
+    assert "pricing" in extra[0][1].lower()
 
 
 # ---------- Tavily ----------
@@ -91,16 +92,24 @@ def test_tavily_bad_key_gives_friendly_error():
         run(client.search("Stripe", "q", MonitoringWindow.DAY))
 
 
-def test_retry_on_429_then_success():
+def test_retry_on_429_then_success(monkeypatch):
     calls = {"n": 0}
 
     def handler(request):
         calls["n"] += 1
-        return httpx.Response(429) if calls["n"] < 3 else httpx.Response(200, json={"results": []})
+        return (
+            httpx.Response(429, headers={"Retry-After": "0"})
+            if calls["n"] == 1
+            else httpx.Response(200, json={"results": []})
+        )
 
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("app.search.tavily_client.asyncio.sleep", no_sleep)
     client = TavilyClient(SecretStr("k"), client=fake_client(handler))
     assert run(client.search("Stripe", "q", MonitoringWindow.DAY)) == []
-    assert calls["n"] == 3
+    assert calls["n"] == 2
 
 
 def test_tavily_retries_connect_error_with_exponential_async_backoff(monkeypatch):
@@ -112,7 +121,7 @@ def test_tavily_retries_connect_error_with_exponential_async_backoff(monkeypatch
 
     async def send_request():
         calls["n"] += 1
-        if calls["n"] < 4:
+        if calls["n"] < 2:
             raise httpx.ConnectError("connection reset")
         return httpx.Response(200, json={"results": []})
 
@@ -120,8 +129,21 @@ def test_tavily_retries_connect_error_with_exponential_async_backoff(monkeypatch
     response = run(tavily_search_with_retry(send_request))
 
     assert response.status_code == 200
-    assert calls["n"] == 4
-    assert delays == [2, 4, 8]
+    assert calls["n"] == 2
+    assert delays == [0.5]
+
+
+def test_tavily_connection_failure_has_proxy_guidance():
+    calls = 0
+
+    async def send_request():
+        nonlocal calls
+        calls += 1
+        raise httpx.ConnectError("connection refused")
+
+    with pytest.raises(SearchError, match="configure HTTPS_PROXY.*allow outbound HTTPS"):
+        run(tavily_search_with_retry(send_request, max_attempts=1))
+    assert calls == 1
 
 
 def test_gives_up_after_retries():
@@ -130,7 +152,7 @@ def test_gives_up_after_retries():
         run(client.search("Stripe", "q", MonitoringWindow.DAY))
 
 
-def test_tavily_session_uses_fresh_retrying_transport_proxy_and_timeouts(monkeypatch):
+def test_tavily_session_disables_nested_transport_retries_and_uses_proxy(monkeypatch):
     from app.search import tavily_client
 
     seen = {}
@@ -149,9 +171,9 @@ def test_tavily_session_uses_fresh_retrying_transport_proxy_and_timeouts(monkeyp
 
     tavily_client._make_http_client(30.0)
 
-    assert seen["transport"] == {"retries": 3, "proxy": "http://proxy.example:8080"}
+    assert seen["transport"] == {"retries": 0, "proxy": "http://proxy.example:8080"}
     timeout = seen["client"]["timeout"]
-    assert timeout.read == 30.0 and timeout.connect == 10.0
+    assert timeout.read == 30.0 and timeout.connect == 5.0
 
 
 def test_brave_parses_news_and_service_uses_selected_provider():
@@ -201,6 +223,21 @@ def test_google_news_rss_does_not_run_paid_providers_as_extra_searches():
     providers, errors = _build_providers(settings)
     assert [provider.name for provider in providers] == ["google_news_rss"]
     assert errors == []
+
+
+@pytest.mark.parametrize("provider_name", ["brave", "tavily", "google_news_rss"])
+def test_zero_hit_stat_is_present_for_every_search_provider(provider_name):
+    class EmptyProvider:
+        name = provider_name
+
+        async def search(self, *_args):
+            return []
+
+    request = WatchRequest(companies=FIVE)
+    settings = Settings(_env_file=None, max_concurrency=1)
+    result = run(collect(request, settings=settings, providers=[EmptyProvider()], now=NOW))
+
+    assert result.stats["zero_hit"] == result.stats["searches"] > 0
 
 
 def test_generic_http_retry_does_not_repeat_rate_limited_publisher_requests():
@@ -305,14 +342,16 @@ def test_service_filters_and_survives_failures():
     broken = FakeProvider("tavily", fail=True)
     req = WatchRequest(companies=FIVE, window="7d")
     result = run(collect(req, providers=[broken, good], now=NOW))
-    assert [a.url for a in result.articles] == ["https://x.com/1", "https://x.com/4"]
+    assert [a.url for a in result.articles] == ["https://x.com/1"]
     assert result.stats["too_old"] == 1
     assert result.stats["not_mentioning_company"] == 1
     assert result.stats["undated_kept"] == 1
+    assert result.stats["limit_excluded"] == 1
+    assert result.stats["kept"] == 1
     assert any("tavily / Stripe: SearchError: boom" in e for e in result.errors)  # provider failure remains visible
 
 
-def test_service_limits_enrichment_to_recent_distinct_articles_per_company(monkeypatch):
+def test_service_limits_enrichment_to_one_recent_distinct_article_per_company(monkeypatch):
     async def resolve_url(url, _client):
         return url
 
@@ -345,10 +384,7 @@ def test_service_limits_enrichment_to_recent_distinct_articles_per_company(monke
         now=NOW,
     ))
 
-    assert [article.url for article in result.articles] == [
-        "https://example.com/1",
-        "https://example.com/2",
-    ]
-    assert result.stats["limit_excluded"] == 2
-    assert result.stats["kept"] == 2
+    assert [article.url for article in result.articles] == ["https://example.com/1"]
+    assert result.stats["limit_excluded"] == 3
+    assert result.stats["kept"] == 1
 
