@@ -1,7 +1,6 @@
-streamlit>=1.41,<2.0
+
+streamlit>=1.61.1,<2.0
 pandas>=2.2,<3.0
-fastapi==0.115.6
-uvicorn[standard]==0.34.0
 pydantic==2.10.4
 pydantic-settings==2.7.0
 python-dotenv==1.0.1
@@ -13,4 +12,3 @@ tavily-python>=0.5.0,<1.0.0
 
 # Test suite
 pytest==8.3.4
-starlette>=0.46.0,<1.4.0
