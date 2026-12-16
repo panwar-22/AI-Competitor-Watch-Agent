@@ -1,10 +1,11 @@
-"""Evidence-bound Groq executive summaries with validated local fallback."""
+"""Evidence-bound Gemini executive summaries with validated local fallback."""
 import json
 import re
 from collections import Counter
 from typing import Any
 
-from groq import Groq
+from google import genai
+from google.genai import types
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from app.ai.groq_utils import RequestMetrics, _call_with_retries
@@ -32,16 +33,12 @@ class ExecutiveSummary(BaseModel):
         return bullets
 
 
-def fallback_summary(
-    updates: list[Update], *, provider_display_name: str | None = None,
-    rate_limited: bool = False,
-) -> list[str]:
-    """Create three short statements using only structured update fields."""
+def fallback_summary(updates: list[Update], *, provider_display_name: str | None = None,
+                     rate_limited: bool = False) -> list[str]:
     if not updates:
         if rate_limited and provider_display_name:
             return [f"No material updates could be confirmed after {provider_display_name} rate limiting; candidate stories remain in the review queue."]
         return [EMPTY_SUMMARY]
-
     high_count = sum(update.importance.value == "High" for update in updates)
     company_count = len({update.company for update in updates})
     category_counts = Counter(update.category.value for update in updates)
@@ -49,7 +46,6 @@ def fallback_summary(
     category_text = ", ".join(top_categories[:3])
     company_label = "company" if company_count == 1 else "companies"
     high_label = "update" if high_count == 1 else "updates"
-
     return [
         f"{high_count} high-significance {high_label} led this window.",
         f"Updates covered {len(category_counts)} categories, led by {category_text}.",
@@ -57,27 +53,17 @@ def fallback_summary(
     ]
 
 
-def generate_executive_summary(
-    *,
-    report_date: str,
-    window: str,
-    companies: list[str],
-    updates: list[Update],
-    watchlist: list[str],
-    settings: Settings | None = None,
-    client: Any | None = None,
-    request_metrics: RequestMetrics | None = None,
-) -> list[str]:
-    """Ask Groq for a structured summary; validate every bullet before returning it."""
+def generate_executive_summary(*, report_date: str, window: str, companies: list[str],
+                               updates: list[Update], watchlist: list[str],
+                               settings: Settings | None = None, client: Any | None = None,
+                               request_metrics: RequestMetrics | None = None) -> list[str]:
     if not updates:
         return [EMPTY_SUMMARY]
-
     settings = settings or get_settings()
     if client is None:
-        client = Groq(
-            api_key=settings.groq_api_key.get_secret_value(),
-            max_retries=0,
-        )
+        if not settings.gemini_api_key:
+            raise RuntimeError("GEMINI_API_KEY is not configured")
+        client = genai.Client(api_key=settings.gemini_api_key.get_secret_value())
 
     payload = {
         "report_date": report_date,
@@ -92,32 +78,28 @@ def generate_executive_summary(
         } for update in updates],
         "watchlist": watchlist,
     }
-    schema = json.dumps(ExecutiveSummary.model_json_schema(), ensure_ascii=False)
-    messages = [
-                {
-                    "role": "system",
-                    "content": f"{SUMMARY_SYSTEM_PROMPT}\n\nResponse JSON Schema:\n{schema}",
-                },
-                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
-            ]
+    prompt = json.dumps(payload, ensure_ascii=False)
     response = _call_with_retries(
-        lambda: client.chat.completions.create(
-            model=settings.groq_model,
-            messages=messages,
-            response_format={"type": "json_object"},
-            temperature=0.1,
-            max_tokens=settings.groq_max_tokens,
+        lambda: client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                system_instruction=SUMMARY_SYSTEM_PROMPT,
+                response_mime_type="application/json",
+                response_json_schema=ExecutiveSummary.model_json_schema(),
+                temperature=0.1,
+                max_output_tokens=settings.gemini_max_tokens,
+            ),
         ),
-        model_name=settings.groq_model,
-        token_estimate=sum(len(str(message.get("content", ""))) for message in messages) // 4,
+        model_name=settings.gemini_model,
+        token_estimate=(len(SUMMARY_SYSTEM_PROMPT) + len(prompt)) // 4,
         metrics=request_metrics,
     )
-    choices = getattr(response, "choices", None)
-    text = choices[0].message.content if choices else None
-    if not text:
+    response_text = getattr(response, "text", None)
+    if not response_text:
         raise ValueError(f"{settings.provider_display_name} returned an empty executive summary")
     try:
-        result = ExecutiveSummary.model_validate_json(text)
+        result = ExecutiveSummary.model_validate_json(response_text)
     except ValidationError as exc:
         issues = "; ".join(
             f"{'.'.join(str(part) for part in issue['loc']) or 'response'}: {issue['msg']}"

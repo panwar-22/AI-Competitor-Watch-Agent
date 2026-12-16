@@ -1,44 +1,44 @@
 """Local Streamlit interface for the existing Competitor Watch agent."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import html
 import json
 import os
 import socket
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import urlparse, urlsplit
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urlparse
 
 import pandas as pd
-import httpx
 import streamlit as st
-from backend.app.ui_messages import rate_limit_banner
-
 
 ROOT = Path(__file__).resolve().parent
+BACKEND_DIR = ROOT / "backend"
+if str(BACKEND_DIR) not in sys.path:
+    sys.path.insert(0, str(BACKEND_DIR))
+
+# Streamlit Cloud secrets are exposed to Pydantic through environment variables.
+try:
+    for _key, _value in st.secrets.items():
+        if not isinstance(_value, (dict, list)) and _value is not None:
+            os.environ.setdefault(str(_key), str(_value))
+except Exception:
+    pass
+
+from app.config import get_settings
+from app.pipeline import run_watch
+from app.schemas import Category, MonitoringWindow, WatchRequest
+from app.ui_messages import rate_limit_banner
+
+
 BRIEFS_DIR = ROOT / "briefs"
 
-
-def _backend_url() -> str:
-    """Read the API endpoint from the environment or Streamlit Cloud secrets."""
-    configured = os.environ.get("COMPETITOR_WATCH_API_URL")
-    if not configured:
-        try:
-            configured = st.secrets.get("COMPETITOR_WATCH_API_URL")
-        except Exception:
-            # Local Streamlit runs may not have a secrets.toml file.
-            configured = None
-    return (configured or "http://127.0.0.1:8010").rstrip("/")
-
-
-BACKEND_URL = _backend_url()
-
-WINDOWS = {7: "last 7 days", 14: "last 14 days", 30: "last 30 days", 90: "last 90 days"}
+WINDOWS = {7: "last 7 days", 30: "last 30 days"}
 FOCUS_AREAS = [
     "Pricing", "Hiring", "Partnerships", "Product", "Funding", "M&A",
     "Leadership", "Regulatory", "Technology", "Customer wins",
@@ -55,52 +55,44 @@ EXAMPLES = [
 st.set_page_config(page_title="AI Competitor Watch", page_icon="🛰️", layout="wide")
 
 
-def _run_via_existing_api(inputs: dict) -> dict:
-    """Call the existing FastAPI endpoint and adapt its response for this UI."""
-    window_by_days = {7: "7d", 30: "30d"}
+def _run_in_process(inputs: dict) -> dict:
+    """Run the existing async pipeline in this Streamlit process; no HTTP backend."""
     days = next((days for days, label in WINDOWS.items() if label == inputs.get("time_window")), None)
-    if days not in window_by_days:
-        raise ValueError("The current backend supports 7-day and 30-day windows. Choose one of those options.")
+    window_map = {7: MonitoringWindow.WEEK, 30: MonitoringWindow.MONTH}
+    if days not in window_map:
+        raise ValueError("Choose a supported 7-day or 30-day monitoring window.")
 
     focus_map = {
-        "Pricing": "Pricing", "Hiring": "Hiring", "Partnerships": "Partnership",
-        "Product": "Product", "Funding": "Funding", "M&A": "Acquisition",
-        "Leadership": "Leadership", "Regulatory": "Legal/Regulatory",
-        "Technology": "Technology", "Customer wins": "Customer",
+        "Pricing": Category("Pricing"),
+        "Hiring": Category("Hiring"),
+        "Partnerships": Category("Partnership"),
+        "Product": Category("Product"),
+        "Funding": Category("Funding"),
+        "M&A": Category("Acquisition"),
+        "Leadership": Category("Leadership"),
+        "Regulatory": Category("Legal/Regulatory"),
+        "Technology": Category("Technology"),
+        "Customer wins": Category("Customer"),
     }
-    payload = {
-        "companies": [company["name"] for company in inputs.get("companies", [])],
-        "company_profiles": {
+    companies = inputs.get("companies", [])
+    request = WatchRequest(
+        companies=[company["name"] for company in companies],
+        company_profiles={
             company["name"]: {
                 "domain": company.get("domain", ""),
                 "industry": company.get("industry", ""),
                 "hq": company.get("hq", ""),
             }
-            for company in inputs.get("companies", [])
+            for company in companies
         },
-        "window": window_by_days[days],
-        "focus_areas": [focus_map[item] for item in inputs.get("focus_areas", []) if item in focus_map],
-    }
-    request = Request(
-        f"{BACKEND_URL}/api/watch",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
+        window=window_map[days],
+        focus_areas=[focus_map[item] for item in inputs.get("focus_areas", []) if item in focus_map],
     )
-    try:
-        with urlopen(request, timeout=300) as response:
-            result = json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        try:
-            detail = json.loads(exc.read().decode("utf-8")).get("detail", str(exc))
-        except (ValueError, AttributeError):
-            detail = str(exc)
-        raise RuntimeError(f"Backend returned HTTP {exc.code}: {detail}") from exc
-    except URLError as exc:
-        raise RuntimeError(f"Cannot reach the backend at {BACKEND_URL}. Start both services with run_local.ps1 from the repository root.") from exc
+    result = asyncio.run(run_watch(request))
+    data = result.model_dump(mode="json")
 
     updates = []
-    for item in result.get("updates", []):
+    for item in data.get("updates", []):
         source_date = item.get("published_at")
         updates.append({
             "company": item.get("company", ""),
@@ -113,18 +105,18 @@ def _run_via_existing_api(inputs: dict) -> dict:
             "source_url": item.get("url", ""),
         })
 
-    summary = result.get("summary") or [f"{item['company']}: {item['update']}" for item in updates]
+    stats = data.get("stats") or {}
+    summary = data.get("summary") or [f"{item['company']}: {item['update']}" for item in updates]
     if not updates and not summary:
         summary = ["No material updates met the confidence threshold in this window."]
     watchlist = [
         f"{item.get('company', '')}: {item.get('headline', '')} (review: {item.get('reason', 'date or evidence needs review')})"
-        for item in result.get("review_articles", [])
+        for item in data.get("review_articles", [])
     ]
-    stats = result.get("stats") or {}
     return {
         "report_date": datetime.now().date().isoformat(),
-        "window": result.get("window", payload["window"]),
-        "companies": result.get("companies", payload["companies"]),
+        "window": data.get("window", window_map[days].value),
+        "companies": data.get("companies", request.companies),
         "summary": summary,
         "updates": updates,
         "watchlist": watchlist,
@@ -136,7 +128,7 @@ def _run_via_existing_api(inputs: dict) -> dict:
             "limit_excluded": stats.get("limit_excluded"),
             "rate_limited": stats.get("rate_limited", 0),
             "fallback_used": bool(stats.get("fallback_used", 0)),
-            "provider_display_name": stats.get("provider_display_name", "Groq"),
+            "provider_display_name": stats.get("provider_display_name", "Gemini"),
             "requests_attempted": stats.get("requests_attempted", 0),
             "requests_succeeded": stats.get("requests_succeeded", 0),
             "requests_rate_limited": stats.get("requests_rate_limited", 0),
@@ -144,7 +136,7 @@ def _run_via_existing_api(inputs: dict) -> dict:
             "last_error_status": stats.get("last_error_status"),
             "last_error_code": stats.get("last_error_code"),
             "local_analysis_count": stats.get("local_analysis_count", 0),
-            "rejected": result.get("errors", []),
+            "rejected": data.get("errors", []),
         },
     }
 
@@ -208,7 +200,7 @@ def _show_diagnostics(brief: dict, *, expanded: bool = False) -> None:
         if diagnostics.get("limit_excluded"):
             st.caption(f"Excluded {diagnostics['limit_excluded']} duplicate or over-limit candidates before analysis.")
         if diagnostics.get("fallback_used") and not diagnostics.get("rate_limited"):
-            provider = diagnostics.get("provider_display_name", "Groq")
+            provider = diagnostics.get("provider_display_name", "Gemini")
             st.info(f"{provider} was unavailable; local evidence-based analysis was used for this run.")
         rejected = diagnostics.get("rejected") or []
         if rejected:
@@ -334,7 +326,7 @@ with st.sidebar:
     )
     focus_areas = st.multiselect("Focus areas", FOCUS_AREAS, default=["Pricing", "Partnerships", "Product"])
     run_clicked = st.button("Run agent", type="primary", use_container_width=True)
-    st.caption(f"Backend: {BACKEND_URL} · Article extraction has a short per-story timeout to avoid stalled runs.")
+    st.caption("Gemini analysis + Tavily search · Runs entirely inside Streamlit Cloud.")
     connectivity_clicked = st.button("Test connectivity", use_container_width=True)
 
     st.divider()
@@ -365,56 +357,36 @@ with st.sidebar:
 st.title("Competitor Intelligence Brief")
 st.caption("Add companies, choose a monitoring window, and run the existing analysis agent.")
 if connectivity_clicked:
-    st.subheader("Network Diagnostics")
-    st.write("Backend endpoint:", BACKEND_URL)
+    st.subheader("Configuration & Network Diagnostics")
     try:
-        with httpx.Client(timeout=5.0) as client:
-            health = client.get(f"{BACKEND_URL}/api/health")
-            st.write(f"Backend health: HTTP {health.status_code}", health.json() if health.is_success else health.text[:300])
-            config = client.get(f"{BACKEND_URL}/api/config-check")
-            if config.is_success:
-                config_data = config.json()
-                provider_name = config_data.get("provider_display_name", "AI provider")
-                st.write(f"{provider_name} configured:", config_data.get("llm_ready", False))
-                st.write("Local fallback ready:", config_data.get("fallback_ready", False))
-                st.write("Article analysis cap:", config_data.get("max_articles_per_company", "unknown"))
-                st.write("Backend proxy configured:", config_data.get("outbound_proxy_ready", False))
-                st.write("Search provider:", config_data.get("search_provider", "unknown"))
-    except Exception as exc:
-        st.error(f"Backend connection failed: {type(exc).__name__}: {exc}")
-    for host in ["api.tavily.com", "news.google.com"]:
-        try:
-            ips = sorted({record[4][0] for record in socket.getaddrinfo(host, 443)})
-            st.write(f"{host} resolves to: {ips}")
-        except Exception as exc:
-            st.error(f"{host} DNS failed: {type(exc).__name__}: {exc}")
-
-    proxy = os.getenv("HTTPS_PROXY")
-    proxy_display = "not set"
-    if proxy:
-        try:
-            parsed_proxy = urlsplit(proxy)
+        settings = get_settings()
+        st.write("AI provider:", settings.provider_display_name)
+        st.write("Gemini API key configured:", settings.llm_ready)
+        st.write("Search provider:", settings.search_provider)
+        st.write("Tavily search configured:", settings.search_ready)
+        st.write("Local fallback ready:", True)
+        st.write("Article analysis cap:", settings.max_articles_per_company)
+        proxy = settings.outbound_proxy_url
+        if proxy:
+            parsed_proxy = urlparse(proxy)
             proxy_display = f"{parsed_proxy.scheme}://{parsed_proxy.hostname or 'configured'}"
             if parsed_proxy.port:
                 proxy_display += f":{parsed_proxy.port}"
             if parsed_proxy.username or parsed_proxy.password:
                 proxy_display += " (credentials redacted)"
-        except ValueError:
-            proxy_display = "set (value redacted)"
+        else:
+            proxy_display = "not set"
+        st.write("HTTPS proxy:", proxy_display)
+    except Exception as exc:
+        st.error(f"Configuration check failed: {type(exc).__name__}: {exc}")
 
-    for url in [
-        "https://api.tavily.com/health",
-        "https://news.google.com/rss/search?q=stripe",
-    ]:
+    for host in ["generativelanguage.googleapis.com", "api.tavily.com"]:
         try:
-            response = httpx.get(url, timeout=10, proxy=proxy or None)
-            st.write(f"{url} -> HTTP {response.status_code}, {len(response.content)} bytes")
+            ips = sorted({record[4][0] for record in socket.getaddrinfo(host, 443)})
+            st.write(f"{host} DNS: reachable ({', '.join(ips)})")
         except Exception as exc:
-            st.error(f"{url} -> {type(exc).__name__}: {exc}")
+            st.error(f"{host} DNS failed: {type(exc).__name__}: {exc}")
 
-    st.write("HTTPS_PROXY =", proxy_display)
-    st.write("TAVILY_API_KEY set in Streamlit process =", bool(os.getenv("TAVILY_API_KEY")))
-    st.caption("The agent's search key is configured on the FastAPI backend; this key check covers the Streamlit process only.")
 if "companies_df" not in st.session_state:
     st.session_state.companies_df = pd.DataFrame(EXAMPLES, columns=COMPANY_COLUMNS)
 
@@ -448,18 +420,18 @@ if run_clicked:
     elif missing_domain:
         st.session_state.last_run_error = "A domain is required for every row: " + ", ".join(missing_domain)
     elif not 5 <= len(rows) <= 10:
-        st.session_state.last_run_error = "The connected backend requires 5 to 10 companies per watch run."
+        st.session_state.last_run_error = "The watch run requires 5 to 10 companies."
     else:
         inputs = {"companies": rows, "time_window": WINDOWS[window_days], "focus_areas": focus_areas}
         try:
             with st.status("Searching and analyzing recent updates...", expanded=True) as status:
                 status.write("Searching recent news and analyzing the strongest matching stories.")
-                status.write(f"Backend endpoint: {BACKEND_URL}")
+                status.write("Running the analysis pipeline inside Streamlit Cloud.")
                 status.write("Slow publisher pages are skipped after a short timeout; available headlines and snippets are retained.")
                 elapsed = st.empty()
                 started = time.monotonic()
                 with ThreadPoolExecutor(max_workers=1) as executor:
-                    future = executor.submit(_run_via_existing_api, inputs)
+                    future = executor.submit(_run_in_process, inputs)
                     while not future.done():
                         elapsed.caption(f"Agent is working... {int(time.monotonic() - started)} seconds elapsed.")
                         time.sleep(1)

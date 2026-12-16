@@ -4,7 +4,7 @@ import logging
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from app.ai.analyzer import GroqAnalyzer
+from app.ai.analyzer import GeminiAnalyzer
 from app.ai.fallback_analyzer import analyze_fallback
 from app.ai.groq_utils import RequestMetrics, _is_rate_limit_error
 from app.config import get_settings
@@ -53,9 +53,9 @@ def _to_update(article: RawArticle, result: ArticleAnalysis) -> Update:
 async def run_watch(request: WatchRequest, *, settings=None, providers=None,
                     analyzer=None, now=None) -> WatchResult:
     settings = settings or get_settings()
-    provider_name = getattr(settings, "provider_display_name", "Groq")
+    provider_name = getattr(settings, "provider_display_name", "Gemini")
     collected = await collect(request, settings=settings, providers=providers, now=now)
-    analyzer = analyzer or (GroqAnalyzer(settings=settings) if settings.llm_ready else None)
+    analyzer = analyzer or (GeminiAnalyzer(settings=settings) if settings.llm_ready else None)
     candidates = deduplicate_articles(collected.articles)
     def article_date(article):
         published = article.published_at

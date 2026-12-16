@@ -1,4 +1,4 @@
-"""Retry and rate-limit helpers shared by Groq-backed call sites."""
+"""Provider-neutral retry, rate-limit and request-metrics helpers."""
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from dataclasses import dataclass, field
@@ -7,8 +7,6 @@ import random
 import threading
 import time
 from typing import Callable, TypeVar
-
-import groq
 
 T = TypeVar("T")
 logger = logging.getLogger(__name__)
@@ -40,17 +38,17 @@ class RequestMetrics:
 
     def record_error(self, error: Exception) -> bool:
         rate_limited = _is_rate_limit_error(error)
-        status = getattr(error, "status_code", None)
+        status = _status_code(error)
         code = getattr(error, "code", None)
-        if rate_limited and not isinstance(status, int):
+        if rate_limited and status is None:
             status = 429
         with self._lock:
             if rate_limited:
                 self.requests_rate_limited += 1
             else:
                 self.requests_failed += 1
-            self.last_error_status = status if isinstance(status, int) else None
-            self.last_error_code = code if isinstance(code, int) else self.last_error_status
+            self.last_error_status = status
+            self.last_error_code = code if isinstance(code, int) else status
         return rate_limited
 
     def snapshot(self) -> dict[str, int | None]:
@@ -66,20 +64,25 @@ class RequestMetrics:
 
 
 def _status_code(error: Exception) -> int | None:
-    if isinstance(error, groq.RateLimitError):
-        return 429
-    status_code = getattr(error, "status_code", None)
-    return status_code if isinstance(status_code, int) else None
+    for value in (getattr(error, "status_code", None), getattr(error, "code", None)):
+        if isinstance(value, int):
+            return value
+    response = getattr(error, "response", None)
+    value = getattr(response, "status_code", None)
+    return value if isinstance(value, int) else None
 
 
 def _is_rate_limit_error(error: Exception) -> bool:
-    return isinstance(error, groq.RateLimitError) or getattr(error, "status_code", None) == 429
+    if _status_code(error) == 429:
+        return True
+    name = type(error).__name__.casefold()
+    return any(token in name for token in ("ratelimit", "too many requests", "resourceexhausted"))
 
 
 def _retry_after_seconds(error: Exception) -> float | None:
     response = getattr(error, "response", None)
     headers = getattr(response, "headers", None) or {}
-    value = headers.get("Retry-After")
+    value = headers.get("Retry-After") if hasattr(headers, "get") else None
     if value is None:
         return None
     try:
@@ -106,13 +109,8 @@ def _retry_delay(error: Exception, retry_number: int, total_wait: float, *, rate
     return delay + random.uniform(0.0, jitter_max)
 
 
-def _call_with_retries(
-    operation: Callable[[], T],
-    *,
-    model_name: str = "unknown",
-    token_estimate: int = 0,
-    metrics: RequestMetrics | None = None,
-) -> T:
+def _call_with_retries(operation: Callable[[], T], *, model_name: str = "unknown",
+                       token_estimate: int = 0, metrics: RequestMetrics | None = None) -> T:
     attempt = 0
     total_wait = 0.0
     while True:
@@ -123,20 +121,17 @@ def _call_with_retries(
             result = operation()
             if metrics is not None:
                 metrics.record_success()
-            logger.info("Groq request model=%s token_estimate=%d attempt=%d outcome=success", model_name, token_estimate, attempt)
+            logger.info("Gemini request model=%s token_estimate=%d attempt=%d outcome=success", model_name, token_estimate, attempt)
             return result
         except Exception as exc:
             rate_limit = _is_rate_limit_error(exc)
             if metrics is not None:
                 metrics.record_error(exc)
-            status = getattr(exc, "status_code", None)
-            logger.info(
-                "Groq request model=%s token_estimate=%d attempt=%d outcome=%s status=%s",
-                model_name, token_estimate, attempt,
-                "rate_limited" if rate_limit else "failed", status,
-            )
+            status = _status_code(exc)
+            logger.info("Gemini request model=%s token_estimate=%d attempt=%d outcome=%s status=%s",
+                        model_name, token_estimate, attempt, "rate_limited" if rate_limit else "failed", status)
             max_attempts = MAX_RATE_LIMIT_RETRIES + 1 if rate_limit else MAX_ATTEMPTS
-            if _status_code(exc) not in RETRYABLE_STATUS_CODES or attempt >= max_attempts:
+            if status not in RETRYABLE_STATUS_CODES or attempt >= max_attempts:
                 raise
             delay = _retry_delay(exc, attempt, total_wait, rate_limit=rate_limit)
             if delay > 0:
