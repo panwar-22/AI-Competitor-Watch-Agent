@@ -13,3 +13,4 @@ tavily-python>=0.5.0,<1.0.0
 
 # Test suite
 pytest==8.3.4
+starlette>=0.46.0,<1.4.0
